@@ -1,0 +1,23 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Formal cryptographic framing, XOR involution & sponge/block conservation proofs for `rattle-tls`.
+from std.Bool use Bool, false, true, xor
+from std.Nat use add-sub_cancel, add-sub_of_le, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use refl, ◌≡◌
+
+-- 1. Stream/OTP/Scramble Boolean XOR involution: `(b xor k) xor k == b`.
+pub rattle_tls_xor_involution : (b k : Bool) → xor (xor b k) k ≡ b
+unfolding xor
+rattle_tls_xor_involution false false = refl
+rattle_tls_xor_involution false true = refl
+rattle_tls_xor_involution true false = refl
+rattle_tls_xor_involution true true = refl
+
+-- 2. Sponge/block rate + capacity state width conservation (`rate <= width`).
+pub rattle_tls_state_partition :
+    {rate width : ℕ} → rate ≤ width → rate + (width - rate) ≡ width
+rattle_tls_state_partition h = add-sub_of_le h
+
+-- 3. AEAD / MAC tag expansion & recovery conservation (`(pt_len + tag_len) - tag_len == pt_len`).
+pub rattle_tls_aead_tag_recovery : (pt_len tag_len : ℕ) → (pt_len + tag_len) - tag_len ≡ pt_len
+rattle_tls_aead_tag_recovery pt_len tag_len = add-sub_cancel pt_len tag_len
