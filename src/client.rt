@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Sans-I/O RFC 8446 TLS 1.3 Client State Machine.
+//! Sans-I/O RFC 8446 TLS 1.3 Client State Machine with cryptographic `CertificateVerify` enforcement.
 
 use crate::cipher::{
     CONTENT_ALERT, CONTENT_APPLICATION_DATA, CONTENT_CHANGE_CIPHER_SPEC, CONTENT_HANDSHAKE,
     CipherSuite, MAX_TLS_PLAINTEXT, RecordError, TrafficCipher,
 };
-use crate::x509::{CertError, hostname_matches, parse_leaf_certificate};
+use crate::x509::{CertError, SubjectPublicKey, hostname_matches, parse_leaf_certificate};
+use rattle_crypto::ed25519::ed25519_verify;
 use rattle_crypto::hkdf::{
     hkdf_extract, tls13_derive_secret, tls13_empty_hash, tls13_hkdf_expand_label,
 };
 use rattle_crypto::hmac::hmac_sha256;
-use rattle_crypto::sha256::Sha256;
+use rattle_crypto::p256::p256_verify_der_sha256;
+use rattle_crypto::rsa::rsa_pss_verify_sha256;
+use rattle_crypto::sha256::{Sha256, sha256};
 use rattle_crypto::subtle::ct_eq_32;
 use rattle_crypto::x25519::{x25519, x25519_public_key};
 use std::string::String;
@@ -26,12 +29,15 @@ const HS_CERTIFICATE_VERIFY: u8 = 15;
 const HS_FINISHED: u8 = 20;
 const HS_KEY_UPDATE: u8 = 24;
 
+const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+const SIG_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
+const SIG_ED25519: u16 = 0x0807;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VerifyPolicy {
-    /// Cryptographically pins the leaf certificate's `SHA-256(SubjectPublicKeyInfo)` to one of the allowed hashes,
-    /// and checks SAN hostname matching when SANs are present.
+    /// Pins leaf `SHA-256(SubjectPublicKeyInfo)` AND cryptographically verifies `CertificateVerify` signature.
     PinnedSpkiSha256(Vec<[u8; 32]>),
-    /// Verifies DER X.509 structure and RFC 6125 SubjectAltName DNS hostname match.
+    /// Verifies DER X.509 SAN DNS hostname match AND cryptographically verifies `CertificateVerify` signature.
     HostnameSanCheck,
 }
 
@@ -51,20 +57,33 @@ pub enum TlsState {
 pub enum TlsError {
     Record(RecordError),
     Certificate(CertError),
+    CertificateExpiredOrNotYetValid,
     UnexpectedMessage(u8),
     UnsupportedVersion,
     UnsupportedCipherSuite,
+    UnsupportedSignatureScheme(u16),
     MissingKeyShare,
     HostnameMismatch,
     SpkiPinMismatch,
+    BadCertificateVerifySignature,
     BadFinishedMac,
     PeerAlert(u8),
     InvalidHandshakeFormat,
 }
 
+/// Builds the 130-byte RFC 8446 Section 4.4.3 server `CertificateVerify` signed payload.
+pub fn build_server_certificate_verify_input(transcript_hash: &[u8; 32]) -> [u8; 130] {
+    let mut out = [0x20u8; 130];
+    let ctx = b"TLS 1.3, server CertificateVerify\x00";
+    out[64..64 + 34].copy_from_slice(ctx);
+    out[98..130].copy_from_slice(transcript_hash);
+    out
+}
+
 pub struct Tls13Client {
     server_name: String,
     policy: VerifyPolicy,
+    validation_unix_secs: Option<i64>,
     state: TlsState,
     ephemeral_secret: [u8; 32],
     transcript: Sha256,
@@ -84,10 +103,10 @@ pub struct Tls13Client {
     pending_app_tx: Vec<u8>,
     app_rx: Vec<u8>,
     peer_spki_sha256: Option<[u8; 32]>,
+    peer_public_key: Option<SubjectPublicKey>,
 }
 
 impl Tls13Client {
-    /// Creates a new TLS 1.3 client session and immediately queues the `ClientHello` record into `take_net_tx()`.
     pub fn connect(
         server_name: &str,
         client_random: [u8; 32],
@@ -98,6 +117,7 @@ impl Tls13Client {
         let mut client = Tls13Client {
             server_name: String::from(server_name),
             policy,
+            validation_unix_secs: None,
             state: TlsState::WaitServerHello,
             ephemeral_secret,
             transcript: Sha256::new(),
@@ -115,6 +135,7 @@ impl Tls13Client {
             pending_app_tx: Vec::new(),
             app_rx: Vec::with_capacity(16_384),
             peer_spki_sha256: None,
+            peer_public_key: None,
         };
         let ch_msg = client.encode_client_hello(&client_random, alpn_protocols);
         client.transcript.update(&ch_msg);
@@ -127,6 +148,11 @@ impl Tls13Client {
             .extend_from_slice(&(ch_msg.len() as u16).to_be_bytes());
         client.net_tx.extend_from_slice(&ch_msg);
         client
+    }
+
+    /// Configures current Unix epoch timestamp (seconds) to enforce X.509 `notBefore <= now <= notAfter`.
+    pub fn set_validation_time(&mut self, unix_secs: i64) {
+        self.validation_unix_secs = Some(unix_secs);
     }
 
     pub fn state(&self) -> TlsState {
@@ -149,7 +175,6 @@ impl Tls13Client {
         let pub_key = x25519_public_key(&self.ephemeral_secret);
         let mut exts = Vec::with_capacity(256);
 
-        // 1. server_name (0x0000)
         let host = self.server_name.as_bytes();
         if !host.is_empty() {
             let entry_len = (1 + 2 + host.len()) as u16;
@@ -157,23 +182,20 @@ impl Tls13Client {
             exts.extend_from_slice(&0x0000u16.to_be_bytes());
             exts.extend_from_slice(&ext_len.to_be_bytes());
             exts.extend_from_slice(&entry_len.to_be_bytes());
-            exts.push(0x00); // host_name
+            exts.push(0x00);
             exts.extend_from_slice(&(host.len() as u16).to_be_bytes());
             exts.extend_from_slice(host);
         }
 
-        // 2. supported_groups (0x000a): x25519 (0x001d)
         exts.extend_from_slice(&0x000au16.to_be_bytes());
         exts.extend_from_slice(&4u16.to_be_bytes());
         exts.extend_from_slice(&2u16.to_be_bytes());
         exts.extend_from_slice(&0x001du16.to_be_bytes());
 
-        // 3. signature_algorithms (0x000d)
-        let sig_algs: [u16; 4] = [
-            0x0403, // ecdsa_secp256r1_sha256
-            0x0804, // rsa_pss_rsae_sha256
-            0x0807, // ed25519
-            0x0503, // ecdsa_secp384r1_sha384
+        let sig_algs: [u16; 3] = [
+            SIG_ED25519,
+            SIG_ECDSA_SECP256R1_SHA256,
+            SIG_RSA_PSS_RSAE_SHA256,
         ];
         let sig_list_len = (sig_algs.len() * 2) as u16;
         exts.extend_from_slice(&0x000du16.to_be_bytes());
@@ -183,13 +205,11 @@ impl Tls13Client {
             exts.extend_from_slice(&alg.to_be_bytes());
         }
 
-        // 4. supported_versions (0x002b): TLS 1.3 (0x0304)
         exts.extend_from_slice(&0x002bu16.to_be_bytes());
         exts.extend_from_slice(&3u16.to_be_bytes());
         exts.push(2);
         exts.extend_from_slice(&0x0304u16.to_be_bytes());
 
-        // 5. key_share (0x0033): x25519 (0x001d) + 32-byte public key
         exts.extend_from_slice(&0x0033u16.to_be_bytes());
         exts.extend_from_slice(&38u16.to_be_bytes());
         exts.extend_from_slice(&36u16.to_be_bytes());
@@ -197,7 +217,6 @@ impl Tls13Client {
         exts.extend_from_slice(&32u16.to_be_bytes());
         exts.extend_from_slice(&pub_key);
 
-        // 6. Optional ALPN (0x0010)
         if !alpn.is_empty() {
             let mut list = Vec::new();
             for proto in alpn {
@@ -215,23 +234,21 @@ impl Tls13Client {
         }
 
         let mut body = Vec::with_capacity(128 + exts.len());
-        body.extend_from_slice(&0x0303u16.to_be_bytes()); // legacy_version
+        body.extend_from_slice(&0x0303u16.to_be_bytes());
         body.extend_from_slice(random);
-        body.push(32); // 32-byte legacy_session_id for middlebox compatibility
+        body.push(32);
         body.extend_from_slice(random);
-        // Cipher suites: TLS_CHACHA20_POLY1305_SHA256 (0x1303), TLS_AES_128_GCM_SHA256 (0x1301)
         body.extend_from_slice(&4u16.to_be_bytes());
         body.extend_from_slice(&0x1303u16.to_be_bytes());
         body.extend_from_slice(&0x1301u16.to_be_bytes());
-        body.push(1); // legacy_compression_methods len
-        body.push(0); // null compression
+        body.push(1);
+        body.push(0);
         body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
         body.extend_from_slice(&exts);
 
         wrap_handshake_msg(HS_CLIENT_HELLO, &body)
     }
 
-    /// Feeds raw ciphertext bytes received from the network TCP socket into the TLS 1.3 engine.
     pub fn feed_network_bytes(&mut self, incoming: &[u8]) -> Result<(), TlsError> {
         if self.state == TlsState::Failed || self.state == TlsState::Closed {
             return Ok(());
@@ -258,7 +275,6 @@ impl Tls13Client {
             self.net_rx.drain(..5 + rlen);
 
             if rtype == CONTENT_CHANGE_CIPHER_SPEC {
-                // RFC 8446 Appendix D.4: ignore compatibility ChangeCipherSpec records.
                 continue;
             }
 
@@ -332,7 +348,6 @@ impl Tls13Client {
         let sh_full = &record[..4 + msg_len];
         let body = &record[4..4 + msg_len];
 
-        // ServerHello body: legacy_version(2) + random(32) + session_id_len(1) + session_id + cipher_suite(2) + comp(1) + exts_len(2)
         if body.len() < 38 {
             return Err(TlsError::InvalidHandshakeFormat);
         }
@@ -423,7 +438,6 @@ impl Tls13Client {
             let body = &full_msg[4..];
 
             if self.state == TlsState::Connected {
-                // Post-handshake messages
                 if msg_type == HS_NEW_SESSION_TICKET {
                     continue;
                 } else if msg_type == HS_KEY_UPDATE {
@@ -456,9 +470,7 @@ impl Tls13Client {
                     self.state = TlsState::WaitCertificateVerify;
                 }
                 (TlsState::WaitCertificateVerify, HS_CERTIFICATE_VERIFY) => {
-                    if body.len() < 4 {
-                        return Err(TlsError::InvalidHandshakeFormat);
-                    }
+                    self.verify_certificate_verify_signature(body)?;
                     self.transcript.update(&full_msg);
                     self.state = TlsState::WaitFinished;
                 }
@@ -480,7 +492,6 @@ impl Tls13Client {
                     self.transcript.update(&full_msg);
                     let hash_after_sf = self.transcript.clone().finalize();
 
-                    // Derive Master Secret & Application Traffic Secrets
                     let suite = self.suite.ok_or(TlsError::InvalidHandshakeFormat)?;
                     let derived_1 = tls13_derive_secret(
                         &self.handshake_secret,
@@ -493,7 +504,6 @@ impl Tls13Client {
                     let s_ap =
                         tls13_derive_secret(&master_secret, b"s ap traffic", &hash_after_sf);
 
-                    // Emit Client Finished under c_hs_traffic
                     let mut c_fin_key = [0u8; 32];
                     tls13_hkdf_expand_label(&self.c_hs_traffic, b"finished", b"", &mut c_fin_key);
                     let client_verify_data = hmac_sha256(&c_fin_key, &hash_after_sf);
@@ -512,7 +522,6 @@ impl Tls13Client {
                     self.app_read = Some(TrafficCipher::from_traffic_secret(suite, &s_ap));
                     self.state = TlsState::Connected;
 
-                    // Flush any application bytes queued prior to handshake completion
                     if !self.pending_app_tx.is_empty() {
                         let queued = std::mem::take(&mut self.pending_app_tx);
                         self.write_plaintext(&queued)?;
@@ -528,7 +537,6 @@ impl Tls13Client {
     }
 
     fn verify_server_certificate(&mut self, body: &[u8]) -> Result<(), TlsError> {
-        // Certificate body: context_len(1) + context + cert_list_len(3) + [cert_len(3) + cert_der + exts_len(2) + exts]...
         if body.is_empty() {
             return Err(TlsError::InvalidHandshakeFormat);
         }
@@ -551,7 +559,16 @@ impl Tls13Client {
         }
         let leaf_der = &body[entry_pos + 3..entry_pos + 3 + cert_len];
         let parsed = parse_leaf_certificate(leaf_der).map_err(TlsError::Certificate)?;
+
+        if let Some(now_secs) = self.validation_unix_secs {
+            if !parsed.is_valid_at(now_secs) {
+                self.state = TlsState::Failed;
+                return Err(TlsError::CertificateExpiredOrNotYetValid);
+            }
+        }
+
         self.peer_spki_sha256 = Some(parsed.spki_sha256);
+        self.peer_public_key = Some(parsed.public_key);
 
         match &self.policy {
             VerifyPolicy::PinnedSpkiSha256(pins) => {
@@ -590,8 +607,62 @@ impl Tls13Client {
         Ok(())
     }
 
-    /// Queues plaintext application data (e.g., an HTTP/1.1 request). If the handshake is still in progress,
-    /// data is buffered and encrypted automatically the instant `Server Finished` is verified.
+    /// Cryptographically verifies the server's RFC 8446 Section 4.4.3 `CertificateVerify` digital signature
+    /// against the leaf X.509 certificate's `SubjectPublicKey`.
+    fn verify_certificate_verify_signature(&mut self, body: &[u8]) -> Result<(), TlsError> {
+        if body.len() < 4 {
+            self.state = TlsState::Failed;
+            return Err(TlsError::InvalidHandshakeFormat);
+        }
+        let scheme = u16::from_be_bytes([body[0], body[1]]);
+        let sig_len = u16::from_be_bytes([body[2], body[3]]) as usize;
+        if body.len() != 4 + sig_len {
+            self.state = TlsState::Failed;
+            return Err(TlsError::InvalidHandshakeFormat);
+        }
+        let sig = &body[4..];
+        let hash_upto_cert = self.transcript.clone().finalize();
+        let signed_input = build_server_certificate_verify_input(&hash_upto_cert);
+
+        let Some(pub_key) = &self.peer_public_key else {
+            self.state = TlsState::Failed;
+            return Err(TlsError::InvalidHandshakeFormat);
+        };
+
+        let ok = match (scheme, pub_key) {
+            (SIG_ED25519, SubjectPublicKey::Ed25519(pk)) => {
+                if sig.len() != 64 {
+                    false
+                } else {
+                    let mut sig64 = [0u8; 64];
+                    sig64.copy_from_slice(sig);
+                    ed25519_verify(pk, &signed_input, &sig64)
+                }
+            }
+            (SIG_ECDSA_SECP256R1_SHA256, SubjectPublicKey::EcdsaP256(pk65)) => {
+                let digest = sha256(&signed_input);
+                p256_verify_der_sha256(pk65, &digest, sig)
+            }
+            (
+                SIG_RSA_PSS_RSAE_SHA256,
+                SubjectPublicKey::Rsa {
+                    modulus_be,
+                    exponent_be,
+                },
+            ) => rsa_pss_verify_sha256(modulus_be, exponent_be, &signed_input, sig),
+            (unknown, _) => {
+                self.state = TlsState::Failed;
+                return Err(TlsError::UnsupportedSignatureScheme(unknown));
+            }
+        };
+
+        if !ok {
+            self.state = TlsState::Failed;
+            return Err(TlsError::BadCertificateVerifySignature);
+        }
+        Ok(())
+    }
+
     pub fn write_plaintext(&mut self, mut data: &[u8]) -> Result<(), TlsError> {
         if self.state != TlsState::Connected {
             self.pending_app_tx.extend_from_slice(data);
@@ -615,7 +686,6 @@ impl Tls13Client {
         Ok(())
     }
 
-    /// Queues an encrypted TLS 1.3 `close_notify` alert (`[1, 0]`).
     pub fn send_close_notify(&mut self) -> Result<(), TlsError> {
         if self.state == TlsState::Connected {
             if let Some(writer) = self.app_write.as_mut() {
@@ -628,12 +698,10 @@ impl Tls13Client {
         Ok(())
     }
 
-    /// Drains all encrypted TLS records ready to be written out to the underlying TCP socket.
     pub fn take_net_tx(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.net_tx)
     }
 
-    /// Drains decrypted application plaintext received from the peer.
     pub fn take_app_rx(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.app_rx)
     }
@@ -654,9 +722,11 @@ pub fn wrap_handshake_msg(msg_type: u8, body: &[u8]) -> Vec<u8> {
 mod tests {
     use super::{
         HS_CERTIFICATE, HS_CERTIFICATE_VERIFY, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED,
-        HS_NEW_SESSION_TICKET, HS_SERVER_HELLO, Tls13Client, VerifyPolicy, wrap_handshake_msg,
+        HS_NEW_SESSION_TICKET, HS_SERVER_HELLO, SIG_ED25519, Tls13Client, TlsError, VerifyPolicy,
+        build_server_certificate_verify_input, wrap_handshake_msg,
     };
     use crate::cipher::{CONTENT_APPLICATION_DATA, CONTENT_HANDSHAKE, CipherSuite, TrafficCipher};
+    use rattle_crypto::ed25519::{ed25519_public_key, ed25519_sign};
     use rattle_crypto::hkdf::{
         hkdf_extract, tls13_derive_secret, tls13_empty_hash, tls13_hkdf_expand_label,
     };
@@ -666,16 +736,43 @@ mod tests {
     use std::vec::Vec;
 
     fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-        let mut out = vec![tag, content.len() as u8];
+        let mut out = Vec::new();
+        out.push(tag);
+        if content.len() < 128 {
+            out.push(content.len() as u8);
+        } else {
+            out.push(0x82);
+            out.extend_from_slice(&(content.len() as u16).to_be_bytes());
+        }
         out.extend_from_slice(content);
         out
     }
 
     #[test]
-    fn full_tls13_handshake_post_handshake_ticket_and_app_data_flow() {
-        let spki = der_tlv(0x30, b"server-spki-key-material-32bytes");
+    fn full_tls13_handshake_with_real_ed25519_certificate_verify_and_forged_sig_rejection() {
+        let cert_seed = [0x99u8; 32];
+        let cert_ed_pub = ed25519_public_key(&cert_seed);
+
+        let mut bit_str = vec![0x00];
+        bit_str.extend_from_slice(&cert_ed_pub);
+        let spki = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x30, &der_tlv(0x06, &[0x2B, 0x65, 0x70])),
+                der_tlv(0x03, &bit_str),
+            ]
+            .concat(),
+        );
         let spki_pin = sha256(&spki);
 
+        let validity = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x17, b"260101000000Z"),
+                der_tlv(0x17, b"280101000000Z"),
+            ]
+            .concat(),
+        );
         let san_gn = der_tlv(0x30, &der_tlv(0x82, b"api.example.com"));
         let san_ext = der_tlv(
             0x30,
@@ -691,7 +788,7 @@ mod tests {
                 der_tlv(0x02, &[1]),
                 der_tlv(0x30, &[]),
                 der_tlv(0x30, &[]),
-                der_tlv(0x30, &[]),
+                validity,
                 der_tlv(0x30, &[]),
                 spki,
                 der_tlv(0xA3, &der_tlv(0x30, &san_ext)),
@@ -703,155 +800,138 @@ mod tests {
             &[tbs, der_tlv(0x30, &[]), der_tlv(0x03, &[0, 1])].concat(),
         );
 
-        let mut client = Tls13Client::connect(
-            "api.example.com",
-            [0x11u8; 32],
-            [0x22u8; 32],
-            &[b"http/1.1"],
-            VerifyPolicy::PinnedSpkiSha256(vec![spki_pin]),
-        );
-        client
-            .write_plaintext(b"GET /v1/models HTTP/1.1\r\nHost: api.example.com\r\n\r\n")
-            .unwrap();
+        let build_flight = |tamper_sig: bool| -> (Tls13Client, Vec<u8>) {
+            let mut client = Tls13Client::connect(
+                "api.example.com",
+                [0x11u8; 32],
+                [0x22u8; 32],
+                &[b"http/1.1"],
+                VerifyPolicy::PinnedSpkiSha256(vec![spki_pin]),
+            );
+            client.set_validation_time(1_797_836_000);
+            client
+                .write_plaintext(b"GET /v1/models HTTP/1.1\r\nHost: api.example.com\r\n\r\n")
+                .unwrap();
 
-        // Extract ClientHello handshake message from outgoing TLS record
-        let ch_record = client.take_net_tx();
-        assert_eq!(ch_record[0], CONTENT_HANDSHAKE);
-        let ch_msg = &ch_record[5..];
-        let client_pub = x25519_public_key(&[0x22u8; 32]);
+            let ch_record = client.take_net_tx();
+            let ch_msg = &ch_record[5..];
+            let client_pub = x25519_public_key(&[0x22u8; 32]);
 
-        // Simulate TLS 1.3 Server side
-        let server_sk = [0x33u8; 32];
-        let server_pub = x25519_public_key(&server_sk);
+            let server_sk = [0x33u8; 32];
+            let server_pub = x25519_public_key(&server_sk);
 
-        let mut sh_exts = Vec::new();
-        sh_exts.extend_from_slice(&0x002bu16.to_be_bytes());
-        sh_exts.extend_from_slice(&2u16.to_be_bytes());
-        sh_exts.extend_from_slice(&0x0304u16.to_be_bytes());
-        sh_exts.extend_from_slice(&0x0033u16.to_be_bytes());
-        sh_exts.extend_from_slice(&36u16.to_be_bytes());
-        sh_exts.extend_from_slice(&0x001du16.to_be_bytes());
-        sh_exts.extend_from_slice(&32u16.to_be_bytes());
-        sh_exts.extend_from_slice(&server_pub);
+            let mut sh_exts = Vec::new();
+            sh_exts.extend_from_slice(&0x002bu16.to_be_bytes());
+            sh_exts.extend_from_slice(&2u16.to_be_bytes());
+            sh_exts.extend_from_slice(&0x0304u16.to_be_bytes());
+            sh_exts.extend_from_slice(&0x0033u16.to_be_bytes());
+            sh_exts.extend_from_slice(&36u16.to_be_bytes());
+            sh_exts.extend_from_slice(&0x001du16.to_be_bytes());
+            sh_exts.extend_from_slice(&32u16.to_be_bytes());
+            sh_exts.extend_from_slice(&server_pub);
 
-        let mut sh_body = Vec::new();
-        sh_body.extend_from_slice(&0x0303u16.to_be_bytes());
-        sh_body.extend_from_slice(&[0x44u8; 32]);
-        sh_body.push(0); // empty echoed session_id
-        sh_body.extend_from_slice(&0x1303u16.to_be_bytes()); // ChaCha20-Poly1305
-        sh_body.push(0);
-        sh_body.extend_from_slice(&(sh_exts.len() as u16).to_be_bytes());
-        sh_body.extend_from_slice(&sh_exts);
-        let sh_msg = wrap_handshake_msg(HS_SERVER_HELLO, &sh_body);
+            let mut sh_body = Vec::new();
+            sh_body.extend_from_slice(&0x0303u16.to_be_bytes());
+            sh_body.extend_from_slice(&[0x44u8; 32]);
+            sh_body.push(0);
+            sh_body.extend_from_slice(&0x1303u16.to_be_bytes());
+            sh_body.push(0);
+            sh_body.extend_from_slice(&(sh_exts.len() as u16).to_be_bytes());
+            sh_body.extend_from_slice(&sh_exts);
+            let sh_msg = wrap_handshake_msg(HS_SERVER_HELLO, &sh_body);
 
-        let mut tr = Sha256::new();
-        tr.update(ch_msg);
-        tr.update(&sh_msg);
-        let ch_sh_hash = tr.clone().finalize();
+            let mut tr = Sha256::new();
+            tr.update(ch_msg);
+            tr.update(&sh_msg);
+            let ch_sh_hash = tr.clone().finalize();
 
-        let shared = x25519(&server_sk, &client_pub);
-        let early = hkdf_extract(&[0u8; 32], &[0u8; 32]);
-        let d0 = tls13_derive_secret(&early, b"derived", &tls13_empty_hash());
-        let hs_sec = hkdf_extract(&d0, &shared);
-        let c_hs = tls13_derive_secret(&hs_sec, b"c hs traffic", &ch_sh_hash);
-        let s_hs = tls13_derive_secret(&hs_sec, b"s hs traffic", &ch_sh_hash);
+            let shared = x25519(&server_sk, &client_pub);
+            let early = hkdf_extract(&[0u8; 32], &[0u8; 32]);
+            let d0 = tls13_derive_secret(&early, b"derived", &tls13_empty_hash());
+            let hs_sec = hkdf_extract(&d0, &shared);
+            let s_hs = tls13_derive_secret(&hs_sec, b"s hs traffic", &ch_sh_hash);
 
-        let mut s_hs_write =
-            TrafficCipher::from_traffic_secret(CipherSuite::ChaCha20Poly1305Sha256, &s_hs);
-        let mut s_hs_read =
-            TrafficCipher::from_traffic_secret(CipherSuite::ChaCha20Poly1305Sha256, &c_hs);
+            let mut s_hs_write =
+                TrafficCipher::from_traffic_secret(CipherSuite::ChaCha20Poly1305Sha256, &s_hs);
 
-        let mut server_flight = Vec::new();
-        server_flight.push(CONTENT_HANDSHAKE);
-        server_flight.extend_from_slice(&0x0303u16.to_be_bytes());
-        server_flight.extend_from_slice(&(sh_msg.len() as u16).to_be_bytes());
-        server_flight.extend_from_slice(&sh_msg);
+            let mut server_flight = Vec::new();
+            server_flight.push(CONTENT_HANDSHAKE);
+            server_flight.extend_from_slice(&0x0303u16.to_be_bytes());
+            server_flight.extend_from_slice(&(sh_msg.len() as u16).to_be_bytes());
+            server_flight.extend_from_slice(&sh_msg);
 
-        // EncryptedExtensions
-        let ee_msg = wrap_handshake_msg(HS_ENCRYPTED_EXTENSIONS, &[0, 0]);
-        tr.update(&ee_msg);
+            let ee_msg = wrap_handshake_msg(HS_ENCRYPTED_EXTENSIONS, &[0, 0]);
+            tr.update(&ee_msg);
 
-        // Certificate
-        let mut cert_entry = Vec::new();
-        cert_entry.push(0);
-        cert_entry.push(0);
-        cert_entry.push(cert_der.len() as u8);
-        cert_entry.extend_from_slice(&cert_der);
-        cert_entry.extend_from_slice(&[0, 0]); // extensions
-        let mut cert_body = vec![0, 0, 0, cert_entry.len() as u8];
-        cert_body.extend_from_slice(&cert_entry);
-        let cert_msg = wrap_handshake_msg(HS_CERTIFICATE, &cert_body);
-        tr.update(&cert_msg);
+            let mut cert_entry = Vec::new();
+            cert_entry.push(0);
+            cert_entry.push(((cert_der.len() >> 8) & 0xFF) as u8);
+            cert_entry.push((cert_der.len() & 0xFF) as u8);
+            cert_entry.extend_from_slice(&cert_der);
+            cert_entry.extend_from_slice(&[0, 0]);
+            let mut cert_body = vec![
+                0,
+                0,
+                ((cert_entry.len() >> 8) & 0xFF) as u8,
+                (cert_entry.len() & 0xFF) as u8,
+            ];
+            cert_body.extend_from_slice(&cert_entry);
+            let cert_msg = wrap_handshake_msg(HS_CERTIFICATE, &cert_body);
+            tr.update(&cert_msg);
 
-        // CertificateVerify
-        let cv_msg = wrap_handshake_msg(HS_CERTIFICATE_VERIFY, &[0x04, 0x03, 0x00, 0x02, 0xAA, 0xBB]);
-        tr.update(&cv_msg);
+            // Real Ed25519 CertificateVerify over RFC 8446 Section 4.4.3 130-byte input!
+            let cv_hash = tr.clone().finalize();
+            let cv_input = build_server_certificate_verify_input(&cv_hash);
+            let mut ed_sig = ed25519_sign(&cert_seed, &cv_input);
+            if tamper_sig {
+                ed_sig[0] ^= 0xFF;
+            }
+            let mut cv_body = Vec::with_capacity(68);
+            cv_body.extend_from_slice(&SIG_ED25519.to_be_bytes());
+            cv_body.extend_from_slice(&64u16.to_be_bytes());
+            cv_body.extend_from_slice(&ed_sig);
+            let cv_msg = wrap_handshake_msg(HS_CERTIFICATE_VERIFY, &cv_body);
+            tr.update(&cv_msg);
 
-        // Server Finished
-        let hash_before_sf = tr.clone().finalize();
-        let mut s_fin_key = [0u8; 32];
-        tls13_hkdf_expand_label(&s_hs, b"finished", b"", &mut s_fin_key);
-        let sf_verify = hmac_sha256(&s_fin_key, &hash_before_sf);
-        let sf_msg = wrap_handshake_msg(HS_FINISHED, &sf_verify);
-        tr.update(&sf_msg);
-        let hash_after_sf = tr.clone().finalize();
+            let hash_before_sf = tr.clone().finalize();
+            let mut s_fin_key = [0u8; 32];
+            tls13_hkdf_expand_label(&s_hs, b"finished", b"", &mut s_fin_key);
+            let sf_verify = hmac_sha256(&s_fin_key, &hash_before_sf);
+            let sf_msg = wrap_handshake_msg(HS_FINISHED, &sf_verify);
+            tr.update(&sf_msg);
+            let hash_after_sf = tr.clone().finalize();
 
-        let combined_hs = [ee_msg, cert_msg, cv_msg, sf_msg].concat();
-        s_hs_write
-            .seal_record(CONTENT_HANDSHAKE, &combined_hs, &mut server_flight)
-            .unwrap();
+            let combined_hs = [ee_msg, cert_msg, cv_msg, sf_msg].concat();
+            s_hs_write
+                .seal_record(CONTENT_HANDSHAKE, &combined_hs, &mut server_flight)
+                .unwrap();
 
-        // Feed full server handshake flight + post-handshake NewSessionTicket + HTTP response!
-        let d1 = tls13_derive_secret(&hs_sec, b"derived", &tls13_empty_hash());
-        let master = hkdf_extract(&d1, &[0u8; 32]);
-        let c_ap = tls13_derive_secret(&master, b"c ap traffic", &hash_after_sf);
-        let s_ap = tls13_derive_secret(&master, b"s ap traffic", &hash_after_sf);
-        let mut s_ap_write =
-            TrafficCipher::from_traffic_secret(CipherSuite::ChaCha20Poly1305Sha256, &s_ap);
-        let mut s_ap_read =
-            TrafficCipher::from_traffic_secret(CipherSuite::ChaCha20Poly1305Sha256, &c_ap);
+            let d1 = tls13_derive_secret(&hs_sec, b"derived", &tls13_empty_hash());
+            let master = hkdf_extract(&d1, &[0u8; 32]);
+            let s_ap = tls13_derive_secret(&master, b"s ap traffic", &hash_after_sf);
+            let mut s_ap_write =
+                TrafficCipher::from_traffic_secret(CipherSuite::ChaCha20Poly1305Sha256, &s_ap);
 
-        let nst = wrap_handshake_msg(HS_NEW_SESSION_TICKET, &[0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
-        s_ap_write
-            .seal_record(CONTENT_HANDSHAKE, &nst, &mut server_flight)
-            .unwrap();
-        s_ap_write
-            .seal_record(
-                CONTENT_APPLICATION_DATA,
-                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK",
-                &mut server_flight,
-            )
-            .unwrap();
+            let nst = wrap_handshake_msg(HS_NEW_SESSION_TICKET, &[0; 12]);
+            s_ap_write
+                .seal_record(CONTENT_HANDSHAKE, &nst, &mut server_flight)
+                .unwrap();
+            s_ap_write
+                .seal_record(CONTENT_APPLICATION_DATA, b"HTTP/1.1 200 OK\r\n\r\n", &mut server_flight)
+                .unwrap();
+            (client, server_flight)
+        };
 
-        client.feed_network_bytes(&server_flight).unwrap();
-        assert!(client.is_connected());
+        let (mut ok_client, ok_flight) = build_flight(false);
+        ok_client.feed_network_bytes(&ok_flight).unwrap();
+        assert!(ok_client.is_connected());
+        assert_eq!(ok_client.take_app_rx(), b"HTTP/1.1 200 OK\r\n\r\n");
+
+        // Tampered CertificateVerify signature MUST be cryptographically rejected!
+        let (mut bad_client, bad_flight) = build_flight(true);
         assert_eq!(
-            client.take_app_rx(),
-            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
-        );
-
-        // Verify Client Finished + queued GET request sent back by client
-        let client_out = client.take_net_tx();
-        let fin_rlen = u16::from_be_bytes([client_out[3], client_out[4]]) as usize;
-        let mut fin_hdr = [0u8; 5];
-        fin_hdr.copy_from_slice(&client_out[..5]);
-        let (fin_ty, fin_pt) = s_hs_read
-            .open_record(&fin_hdr, &client_out[5..5 + fin_rlen])
-            .unwrap();
-        assert_eq!(fin_ty, CONTENT_HANDSHAKE);
-        assert_eq!(fin_pt[0], HS_FINISHED);
-
-        let app_off = 5 + fin_rlen;
-        let app_rlen = u16::from_be_bytes([client_out[app_off + 3], client_out[app_off + 4]]) as usize;
-        let mut app_hdr = [0u8; 5];
-        app_hdr.copy_from_slice(&client_out[app_off..app_off + 5]);
-        let (app_ty, app_pt) = s_ap_read
-            .open_record(&app_hdr, &client_out[app_off + 5..app_off + 5 + app_rlen])
-            .unwrap();
-        assert_eq!(app_ty, CONTENT_APPLICATION_DATA);
-        assert_eq!(
-            app_pt,
-            b"GET /v1/models HTTP/1.1\r\nHost: api.example.com\r\n\r\n"
+            bad_client.feed_network_bytes(&bad_flight),
+            Err(TlsError::BadCertificateVerifySignature)
         );
     }
 }

@@ -9,6 +9,7 @@ rattle_library(
     deps = [
         "@rattle//library/std",
         "@rattle_crypto//:rattle_crypto",
+        "@rattle_time//:rattle_time",
     ],
 )
 

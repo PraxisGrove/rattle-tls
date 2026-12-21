@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-tls`: Pure-Rattle Sans-I/O TLS 1.3 Client (RFC 8446).
-//!
-//! Supports:
-//! - Cipher suites: `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`) and `TLS_AES_128_GCM_SHA256` (`0x1301`)
-//! - Key exchange: `X25519` (`0x001d`)
-//! - Extensions: SNI (`server_name`), ALPN, `supported_versions`, `signature_algorithms`, `key_share`
-//! - Post-handshake `NewSessionTicket` (`0x04`) consumption and `KeyUpdate` (`0x18`) rotation
-//! - X.509 DER SubjectPublicKeyInfo (`SPKI`) SHA-256 pinning and `SubjectAltName` DNS wildcard matching
+//! `rattle-tls`: Pure-Rattle Sans-I/O TLS 1.3 Client (RFC 8446) with real `CertificateVerify`
+//! cryptographic signature verification (`Ed25519`, `ECDSA P-256`, `RSA-PSS SHA-256`).
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
@@ -17,5 +11,7 @@ pub mod client;
 pub mod x509;
 
 pub use cipher::{CipherSuite, TrafficCipher};
-pub use client::{Tls13Client, TlsError, TlsState, VerifyPolicy};
-pub use x509::{ParsedCert, hostname_matches, parse_leaf_certificate};
+pub use client::{
+    Tls13Client, TlsError, TlsState, VerifyPolicy, build_server_certificate_verify_input,
+};
+pub use x509::{ParsedCert, SubjectPublicKey, hostname_matches, parse_leaf_certificate};

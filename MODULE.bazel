@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""rattle-tls: Sans-I/O RFC 8446 TLS 1.3 client protocol engine in pure Rattle."""
+"""rattle-tls: Sans-I/O RFC 8446 TLS 1.3 client with CertificateVerify cryptographic verification."""
 
 module(
     name = "rattle_tls",
-    version = "0.1.0",
+    version = "0.2.0",
 )
 
 bazel_dep(name = "rattle")
-bazel_dep(name = "rattle_crypto", version = "0.1.0")
+bazel_dep(name = "rattle_bigint", version = "0.1.0")
+bazel_dep(name = "rattle_crypto", version = "0.2.0")
+bazel_dep(name = "rattle_time", version = "0.1.0")
 
 local_path_override(
     module_name = "rattle",
@@ -16,7 +18,19 @@ local_path_override(
 )
 
 git_override(
+    module_name = "rattle_bigint",
+    commit = "118e6d0db990fa526535d1d1b33c6cfb2dc579e5",
+    remote = "https://github.com/PraxisGrove/rattle-bigint.git",
+)
+
+git_override(
     module_name = "rattle_crypto",
-    commit = "e4c9019ce7279716ff0f165da57ef937f0104e7e",
+    commit = "3fd6786b14c2e31ecfbfdbfc8897f90d012296db",
     remote = "https://github.com/PraxisGrove/rattle-crypto.git",
+)
+
+git_override(
+    module_name = "rattle_time",
+    commit = "a0c75f91e3c792e3edfb6509529ebdc09467f449",
+    remote = "https://github.com/PraxisGrove/rattle-time.git",
 )
