@@ -20,18 +20,18 @@ use rattle_crypto::x25519::{x25519, x25519_public_key};
 use std::string::String;
 use std::vec::Vec;
 
-const HS_CLIENT_HELLO: u8 = 1;
-const HS_SERVER_HELLO: u8 = 2;
-const HS_NEW_SESSION_TICKET: u8 = 4;
-const HS_ENCRYPTED_EXTENSIONS: u8 = 8;
-const HS_CERTIFICATE: u8 = 11;
-const HS_CERTIFICATE_VERIFY: u8 = 15;
-const HS_FINISHED: u8 = 20;
-const HS_KEY_UPDATE: u8 = 24;
+pub(crate) const HS_CLIENT_HELLO: u8 = 1;
+pub(crate) const HS_SERVER_HELLO: u8 = 2;
+pub(crate) const HS_NEW_SESSION_TICKET: u8 = 4;
+pub(crate) const HS_ENCRYPTED_EXTENSIONS: u8 = 8;
+pub(crate) const HS_CERTIFICATE: u8 = 11;
+pub(crate) const HS_CERTIFICATE_VERIFY: u8 = 15;
+pub(crate) const HS_FINISHED: u8 = 20;
+pub(crate) const HS_KEY_UPDATE: u8 = 24;
 
-const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
-const SIG_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
-const SIG_ED25519: u16 = 0x0807;
+pub(crate) const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+pub(crate) const SIG_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
+pub(crate) const SIG_ED25519: u16 = 0x0807;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VerifyPolicy {
@@ -289,18 +289,25 @@ impl Tls13Client {
                 }
                 self.process_server_hello_record(&record_body)?;
             } else {
-                let (inner_type, plaintext) = if self.state == TlsState::Connected {
+                let open_res = if self.state == TlsState::Connected {
                     let cipher = self
                         .app_read
                         .as_mut()
                         .ok_or(TlsError::InvalidHandshakeFormat)?;
-                    cipher.open_record(&hdr, &record_body).map_err(TlsError::Record)?
+                    cipher.open_record(&hdr, &record_body)
                 } else {
                     let cipher = self
                         .hs_read
                         .as_mut()
                         .ok_or(TlsError::InvalidHandshakeFormat)?;
-                    cipher.open_record(&hdr, &record_body).map_err(TlsError::Record)?
+                    cipher.open_record(&hdr, &record_body)
+                };
+                let (inner_type, plaintext) = match open_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.state = TlsState::Failed;
+                        return Err(TlsError::Record(e));
+                    }
                 };
 
                 match inner_type {

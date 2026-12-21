@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-tls`: Pure-Rattle Sans-I/O TLS 1.3 Client (RFC 8446) with real `CertificateVerify`
-//! cryptographic signature verification (`Ed25519`, `ECDSA P-256`, `RSA-PSS SHA-256`).
+//! `rattle-tls`: Pure-Rattle Sans-I/O TLS 1.3 Client and Server (RFC 8446) with real
+//! `CertificateVerify` cryptographic signatures (`Ed25519`, `ECDSA P-256`, `RSA-PSS SHA-256`).
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 
 pub mod cipher;
 pub mod client;
+pub mod server;
 pub mod x509;
 
 pub use cipher::{CipherSuite, TrafficCipher};
 pub use client::{
     Tls13Client, TlsError, TlsState, VerifyPolicy, build_server_certificate_verify_input,
 };
+pub use server::{ServerIdentity, ServerSigningKey, Tls13Server, TlsServerState};
 pub use x509::{ParsedCert, SubjectPublicKey, hostname_matches, parse_leaf_certificate};
