@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use Bool, leb, ltb, true, ℕ, ◌&&◌, ◌+◌
+
+-- Formal record-layer length invariants for rattle-tls (RFC 8446 Section 5.2).
+
+-- TLSInnerPlaintext content must not exceed 2^14 (16,384) bytes, and TLSCiphertext <= 16,640 bytes.
+abbrev pub valid_tls13_record_lengths : ℕ → ℕ → Bool
+valid_tls13_record_lengths plaintext_len ciphertext_len =
+    leb plaintext_len 16384
+    && ltb 16 ciphertext_len
+    && leb ciphertext_len 16640
+    && leb (plaintext_len + 17) ciphertext_len

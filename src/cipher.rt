@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! RFC 8446 Section 5.2 & 7.3 TLS 1.3 AEAD Traffic Key Derivation and Record Layer.
+
+use rattle_crypto::aes128gcm;
+use rattle_crypto::chacha20poly1305;
+use rattle_crypto::hkdf::tls13_hkdf_expand_label;
+use std::vec::Vec;
+
+pub const CONTENT_CHANGE_CIPHER_SPEC: u8 = 20;
+pub const CONTENT_ALERT: u8 = 21;
+pub const CONTENT_HANDSHAKE: u8 = 22;
+pub const CONTENT_APPLICATION_DATA: u8 = 23;
+
+pub const MAX_TLS_PLAINTEXT: usize = 16_384;
+pub const MAX_TLS_CIPHERTEXT: usize = 16_384 + 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CipherSuite {
+    Aes128GcmSha256,
+    ChaCha20Poly1305Sha256,
+}
+
+impl CipherSuite {
+    pub fn code(self) -> u16 {
+        match self {
+            CipherSuite::Aes128GcmSha256 => 0x1301,
+            CipherSuite::ChaCha20Poly1305Sha256 => 0x1303,
+        }
+    }
+
+    pub fn from_code(code: u16) -> Option<CipherSuite> {
+        match code {
+            0x1301 => Some(CipherSuite::Aes128GcmSha256),
+            0x1303 => Some(CipherSuite::ChaCha20Poly1305Sha256),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordError {
+    BadHeader,
+    RecordTooLarge,
+    DecryptFailed,
+    MissingContentType,
+    SequenceOverflow,
+}
+
+#[derive(Clone)]
+pub struct TrafficCipher {
+    suite: CipherSuite,
+    traffic_secret: [u8; 32],
+    key_32: [u8; 32],
+    iv: [u8; 12],
+    seq: u64,
+}
+
+impl TrafficCipher {
+    pub fn from_traffic_secret(suite: CipherSuite, secret: &[u8; 32]) -> TrafficCipher {
+        let mut key_32 = [0u8; 32];
+        match suite {
+            CipherSuite::Aes128GcmSha256 => {
+                tls13_hkdf_expand_label(secret, b"key", b"", &mut key_32[..16]);
+            }
+            CipherSuite::ChaCha20Poly1305Sha256 => {
+                tls13_hkdf_expand_label(secret, b"key", b"", &mut key_32);
+            }
+        }
+        let mut iv = [0u8; 12];
+        tls13_hkdf_expand_label(secret, b"iv", b"", &mut iv);
+
+        TrafficCipher {
+            suite,
+            traffic_secret: *secret,
+            key_32,
+            iv,
+            seq: 0,
+        }
+    }
+
+    pub fn traffic_secret(&self) -> &[u8; 32] {
+        &self.traffic_secret
+    }
+
+    /// Rotates key & IV in-place for RFC 8446 Section 4.6.3 `KeyUpdate` (`"traffic upd"`).
+    pub fn update_traffic_secret(&mut self) {
+        let mut next_secret = [0u8; 32];
+        tls13_hkdf_expand_label(&self.traffic_secret, b"traffic upd", b"", &mut next_secret);
+        *self = TrafficCipher::from_traffic_secret(self.suite, &next_secret);
+    }
+
+    fn record_nonce(&self) -> [u8; 12] {
+        let mut nonce = self.iv;
+        let seq_be = self.seq.to_be_bytes();
+        let mut i = 0;
+        while i < 8 {
+            nonce[4 + i] ^= seq_be[i];
+            i += 1;
+        }
+        nonce
+    }
+
+    /// Encrypts one TLS 1.3 inner record (`content || [inner_type]`) and appends full 5B+ciphertext+16B frame to `out`.
+    pub fn seal_record(
+        &mut self,
+        inner_type: u8,
+        content: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), RecordError> {
+        if content.len() > MAX_TLS_PLAINTEXT {
+            return Err(RecordError::RecordTooLarge);
+        }
+        let next_seq = self.seq.checked_add(1).ok_or(RecordError::SequenceOverflow)?;
+
+        let mut inner = Vec::with_capacity(content.len() + 1);
+        inner.extend_from_slice(content);
+        inner.push(inner_type);
+
+        let encrypted_len = inner.len() + 16;
+        let aad = [
+            CONTENT_APPLICATION_DATA,
+            0x03,
+            0x03,
+            ((encrypted_len >> 8) & 0xFF) as u8,
+            (encrypted_len & 0xFF) as u8,
+        ];
+        let nonce = self.record_nonce();
+
+        let (ct, tag) = match self.suite {
+            CipherSuite::Aes128GcmSha256 => {
+                let mut k16 = [0u8; 16];
+                k16.copy_from_slice(&self.key_32[..16]);
+                aes128gcm::seal(&k16, &nonce, &aad, &inner)
+            }
+            CipherSuite::ChaCha20Poly1305Sha256 => {
+                chacha20poly1305::seal(&self.key_32, &nonce, &aad, &inner)
+            }
+        };
+
+        self.seq = next_seq;
+        out.extend_from_slice(&aad);
+        out.extend_from_slice(&ct);
+        out.extend_from_slice(&tag);
+        Ok(())
+    }
+
+    /// Decrypts a `TLSCiphertext` record given its 5-byte header and `payload` (`ciphertext || 16B tag`).
+    /// Returns `(inner_content_type, plaintext)`.
+    pub fn open_record(
+        &mut self,
+        header: &[u8; 5],
+        payload: &[u8],
+    ) -> Result<(u8, Vec<u8>), RecordError> {
+        if header[0] != CONTENT_APPLICATION_DATA || payload.len() < 17 {
+            return Err(RecordError::BadHeader);
+        }
+        if payload.len() > MAX_TLS_CIPHERTEXT {
+            return Err(RecordError::RecordTooLarge);
+        }
+        let next_seq = self.seq.checked_add(1).ok_or(RecordError::SequenceOverflow)?;
+
+        let ct_len = payload.len() - 16;
+        let ct = &payload[..ct_len];
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&payload[ct_len..]);
+        let nonce = self.record_nonce();
+
+        let mut inner = match self.suite {
+            CipherSuite::Aes128GcmSha256 => {
+                let mut k16 = [0u8; 16];
+                k16.copy_from_slice(&self.key_32[..16]);
+                aes128gcm::open(&k16, &nonce, header, ct, &tag)
+                    .map_err(|_| RecordError::DecryptFailed)?
+            }
+            CipherSuite::ChaCha20Poly1305Sha256 => {
+                chacha20poly1305::open(&self.key_32, &nonce, header, ct, &tag)
+                    .map_err(|_| RecordError::DecryptFailed)?
+            }
+        };
+
+        self.seq = next_seq;
+
+        // Strip trailing zero padding and extract actual inner ContentType byte.
+        while inner.last() == Some(&0) {
+            inner.pop();
+        }
+        let inner_type = inner.pop().ok_or(RecordError::MissingContentType)?;
+        Ok((inner_type, inner))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CONTENT_APPLICATION_DATA, CipherSuite, TrafficCipher};
+
+    #[test]
+    fn tls13_record_roundtrip_both_cipher_suites() {
+        for suite in [
+            CipherSuite::ChaCha20Poly1305Sha256,
+            CipherSuite::Aes128GcmSha256,
+        ] {
+            let secret = [0x42u8; 32];
+            let mut writer = TrafficCipher::from_traffic_secret(suite, &secret);
+            let mut reader = TrafficCipher::from_traffic_secret(suite, &secret);
+
+            let mut wire = std::vec::Vec::new();
+            writer
+                .seal_record(CONTENT_APPLICATION_DATA, b"POST /v1/messages HTTP/1.1\r\n", &mut wire)
+                .unwrap();
+
+            let mut hdr = [0u8; 5];
+            hdr.copy_from_slice(&wire[..5]);
+            let (ty, pt) = reader.open_record(&hdr, &wire[5..]).unwrap();
+            assert_eq!(ty, CONTENT_APPLICATION_DATA);
+            assert_eq!(pt, b"POST /v1/messages HTTP/1.1\r\n");
+        }
+    }
+}

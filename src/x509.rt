@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Bounded ASN.1 DER X.509v3 leaf certificate parser for SPKI SHA-256 pinning and SAN hostname checks.
+
+use rattle_crypto::sha256::sha256;
+use std::string::String;
+use std::vec::Vec;
+
+// OID 2.5.29.17 (id-ce-subjectAltName) -> 55 1D 11
+const OID_SUBJECT_ALT_NAME: [u8; 3] = [0x55, 0x1D, 0x11];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedCert {
+    pub spki_sha256: [u8; 32],
+    pub dns_names: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertError {
+    TruncatedDer,
+    InvalidTag,
+    IndefiniteLengthUnsupported,
+    LengthOverflow,
+}
+
+/// Reads one ASN.1 DER `(tag, header_plus_value_slice, value_slice, next_offset)`.
+fn read_tlv(input: &[u8], pos: usize) -> Result<(u8, &[u8], &[u8], usize), CertError> {
+    if pos + 2 > input.len() {
+        return Err(CertError::TruncatedDer);
+    }
+    let tag = input[pos];
+    let first_len = input[pos + 1];
+    let (hdr_len, val_len) = if (first_len & 0x80) == 0 {
+        (2usize, first_len as usize)
+    } else {
+        let count = (first_len & 0x7F) as usize;
+        if count == 0 {
+            return Err(CertError::IndefiniteLengthUnsupported);
+        }
+        if count > 4 {
+            return Err(CertError::LengthOverflow);
+        }
+        if pos + 2 + count > input.len() {
+            return Err(CertError::TruncatedDer);
+        }
+        let mut n = 0usize;
+        let mut i = 0;
+        while i < count {
+            n = (n << 8) | (input[pos + 2 + i] as usize);
+            i += 1;
+        }
+        (2 + count, n)
+    };
+
+    let end = pos
+        .checked_add(hdr_len)
+        .and_then(|v| v.checked_add(val_len))
+        .ok_or(CertError::LengthOverflow)?;
+    if end > input.len() {
+        return Err(CertError::TruncatedDer);
+    }
+    let full = &input[pos..end];
+    let val = &input[pos + hdr_len..end];
+    Ok((tag, full, val, end))
+}
+
+/// Parses an X.509v3 DER certificate to extract `SHA-256(SubjectPublicKeyInfo)` and `dNSName` SAN entries.
+pub fn parse_leaf_certificate(cert_der: &[u8]) -> Result<ParsedCert, CertError> {
+    let (outer_tag, _, cert_seq, _) = read_tlv(cert_der, 0)?;
+    if outer_tag != 0x30 {
+        return Err(CertError::InvalidTag);
+    }
+
+    // TBSCertificate ::= SEQUENCE
+    let (tbs_tag, _, tbs, _) = read_tlv(cert_seq, 0)?;
+    if tbs_tag != 0x30 {
+        return Err(CertError::InvalidTag);
+    }
+
+    let mut cursor = 0;
+    let (first_tag, _, _, next_after_first) = read_tlv(tbs, cursor)?;
+    // Optional [0] EXPLICIT Version
+    if first_tag == 0xA0 {
+        cursor = next_after_first;
+    }
+
+    // Skip: serialNumber, signature, issuer, validity, subject (5 fields)
+    let mut skipped = 0;
+    while skipped < 5 {
+        let (_, _, _, next) = read_tlv(tbs, cursor)?;
+        cursor = next;
+        skipped += 1;
+    }
+
+    // Field 6: SubjectPublicKeyInfo (SEQUENCE 0x30) — hashed over its full DER TLV bytes!
+    let (spki_tag, spki_full_der, _, next_after_spki) = read_tlv(tbs, cursor)?;
+    if spki_tag != 0x30 {
+        return Err(CertError::InvalidTag);
+    }
+    let spki_sha256 = sha256(spki_full_der);
+    cursor = next_after_spki;
+
+    let mut dns_names = Vec::new();
+    while cursor < tbs.len() {
+        let (ext_tag, _, ext_wrapper, next) = read_tlv(tbs, cursor)?;
+        cursor = next;
+        // [3] EXPLICIT Extensions
+        if ext_tag == 0xA3 {
+            let (seq_tag, _, exts_seq, _) = read_tlv(ext_wrapper, 0)?;
+            if seq_tag == 0x30 {
+                parse_extensions_for_san(exts_seq, &mut dns_names);
+            }
+        }
+    }
+
+    Ok(ParsedCert {
+        spki_sha256,
+        dns_names,
+    })
+}
+
+fn parse_extensions_for_san(exts_seq: &[u8], out_names: &mut Vec<String>) {
+    let mut pos = 0;
+    while pos < exts_seq.len() {
+        let Ok((tag, _, ext_body, next)) = read_tlv(exts_seq, pos) else {
+            break;
+        };
+        pos = next;
+        if tag != 0x30 {
+            continue;
+        }
+        let Ok((oid_tag, _, oid_val, mut inner)) = read_tlv(ext_body, 0) else {
+            continue;
+        };
+        if oid_tag != 0x06 || oid_val != OID_SUBJECT_ALT_NAME {
+            continue;
+        }
+        // Optional critical BOOLEAN (0x01)
+        let Ok((next_tag, _, first_val, after_first)) = read_tlv(ext_body, inner) else {
+            continue;
+        };
+        let octets = if next_tag == 0x01 {
+            let Ok((oct_tag, _, oct_val, _)) = read_tlv(ext_body, after_first) else {
+                continue;
+            };
+            if oct_tag != 0x04 {
+                continue;
+            }
+            oct_val
+        } else if next_tag == 0x04 {
+            inner = after_first;
+            let _ = inner;
+            first_val
+        } else {
+            continue;
+        };
+
+        let Ok((gn_seq_tag, _, gn_seq, _)) = read_tlv(octets, 0) else {
+            continue;
+        };
+        if gn_seq_tag != 0x30 {
+            continue;
+        }
+        let mut gpos = 0;
+        while gpos < gn_seq.len() {
+            let Ok((gn_tag, _, gn_val, gnext)) = read_tlv(gn_seq, gpos) else {
+                break;
+            };
+            gpos = gnext;
+            // dNSName [2] IMPLICIT IA5String -> 0x82
+            if gn_tag == 0x82 {
+                if let Ok(s) = std::str::from_utf8(gn_val) {
+                    out_names.push(String::from(s));
+                }
+            }
+        }
+    }
+}
+
+/// RFC 6125 case-insensitive DNS hostname and single-label leading wildcard (`*.example.com`) matcher.
+pub fn hostname_matches(pattern: &str, host: &str) -> bool {
+    let p = pattern.trim_end_matches('.').to_ascii_lowercase();
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    if p.is_empty() || h.is_empty() {
+        return false;
+    }
+    if let Some(suffix) = p.strip_prefix("*.") {
+        if suffix.contains('*') || !suffix.contains('.') {
+            return false;
+        }
+        if let Some((first_label, rest)) = h.split_once('.') {
+            return !first_label.is_empty() && rest == suffix;
+        }
+        false
+    } else {
+        p == h
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hostname_matches, parse_leaf_certificate};
+    use rattle_crypto::sha256::sha256;
+    use std::vec::Vec;
+
+    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(tag);
+        if content.len() < 128 {
+            out.push(content.len() as u8);
+        } else {
+            out.push(0x82);
+            out.extend_from_slice(&(content.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    #[test]
+    fn x509_spki_pin_and_san_wildcard_extraction() {
+        let spki = der_tlv(0x30, b"mock-x25519-or-ecdsa-public-key-bytes");
+        let expected_pin = sha256(&spki);
+
+        // Build SAN extension with "*.openai.com" and "api.anthropic.com"
+        let mut gn_items = Vec::new();
+        gn_items.extend_from_slice(&der_tlv(0x82, b"*.openai.com"));
+        gn_items.extend_from_slice(&der_tlv(0x82, b"api.anthropic.com"));
+        let gn_seq = der_tlv(0x30, &gn_items);
+        let san_ext_body = [
+            der_tlv(0x06, &[0x55, 0x1D, 0x11]),
+            der_tlv(0x04, &gn_seq),
+        ]
+        .concat();
+        let exts = der_tlv(0xA3, &der_tlv(0x30, &der_tlv(0x30, &san_ext_body)));
+
+        let tbs_body = [
+            der_tlv(0xA0, &der_tlv(0x02, &[0x02])), // v3
+            der_tlv(0x02, &[0x01]),                 // serial
+            der_tlv(0x30, &[0x05, 0x00]),           // sig alg
+            der_tlv(0x30, &[]),                     // issuer
+            der_tlv(0x30, &[]),                     // validity
+            der_tlv(0x30, &[]),                     // subject
+            spki,                                   // SubjectPublicKeyInfo
+            exts,                                   // Extensions
+        ]
+        .concat();
+        let cert_der = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x30, &tbs_body),
+                der_tlv(0x30, &[0x05, 0x00]),
+                der_tlv(0x03, &[0x00, 0xAA, 0xBB]),
+            ]
+            .concat(),
+        );
+
+        let parsed = parse_leaf_certificate(&cert_der).unwrap();
+        assert_eq!(parsed.spki_sha256, expected_pin);
+        assert_eq!(parsed.dns_names.len(), 2);
+        assert!(hostname_matches(&parsed.dns_names[0], "api.openai.com"));
+        assert!(!hostname_matches(&parsed.dns_names[0], "sub.api.openai.com"));
+        assert!(hostname_matches(&parsed.dns_names[1], "api.anthropic.com"));
+    }
+}

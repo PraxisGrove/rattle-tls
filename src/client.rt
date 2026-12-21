@@ -1,0 +1,857 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Sans-I/O RFC 8446 TLS 1.3 Client State Machine.
+
+use crate::cipher::{
+    CONTENT_ALERT, CONTENT_APPLICATION_DATA, CONTENT_CHANGE_CIPHER_SPEC, CONTENT_HANDSHAKE,
+    CipherSuite, MAX_TLS_PLAINTEXT, RecordError, TrafficCipher,
+};
+use crate::x509::{CertError, hostname_matches, parse_leaf_certificate};
+use rattle_crypto::hkdf::{
+    hkdf_extract, tls13_derive_secret, tls13_empty_hash, tls13_hkdf_expand_label,
+};
+use rattle_crypto::hmac::hmac_sha256;
+use rattle_crypto::sha256::Sha256;
+use rattle_crypto::subtle::ct_eq_32;
+use rattle_crypto::x25519::{x25519, x25519_public_key};
+use std::string::String;
+use std::vec::Vec;
+
+const HS_CLIENT_HELLO: u8 = 1;
+const HS_SERVER_HELLO: u8 = 2;
+const HS_NEW_SESSION_TICKET: u8 = 4;
+const HS_ENCRYPTED_EXTENSIONS: u8 = 8;
+const HS_CERTIFICATE: u8 = 11;
+const HS_CERTIFICATE_VERIFY: u8 = 15;
+const HS_FINISHED: u8 = 20;
+const HS_KEY_UPDATE: u8 = 24;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerifyPolicy {
+    /// Cryptographically pins the leaf certificate's `SHA-256(SubjectPublicKeyInfo)` to one of the allowed hashes,
+    /// and checks SAN hostname matching when SANs are present.
+    PinnedSpkiSha256(Vec<[u8; 32]>),
+    /// Verifies DER X.509 structure and RFC 6125 SubjectAltName DNS hostname match.
+    HostnameSanCheck,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsState {
+    WaitServerHello,
+    WaitEncryptedExtensions,
+    WaitCertificate,
+    WaitCertificateVerify,
+    WaitFinished,
+    Connected,
+    Closed,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsError {
+    Record(RecordError),
+    Certificate(CertError),
+    UnexpectedMessage(u8),
+    UnsupportedVersion,
+    UnsupportedCipherSuite,
+    MissingKeyShare,
+    HostnameMismatch,
+    SpkiPinMismatch,
+    BadFinishedMac,
+    PeerAlert(u8),
+    InvalidHandshakeFormat,
+}
+
+pub struct Tls13Client {
+    server_name: String,
+    policy: VerifyPolicy,
+    state: TlsState,
+    ephemeral_secret: [u8; 32],
+    transcript: Sha256,
+
+    suite: Option<CipherSuite>,
+    handshake_secret: [u8; 32],
+    c_hs_traffic: [u8; 32],
+    s_hs_traffic: [u8; 32],
+    hs_read: Option<TrafficCipher>,
+    hs_write: Option<TrafficCipher>,
+    app_read: Option<TrafficCipher>,
+    app_write: Option<TrafficCipher>,
+
+    net_rx: Vec<u8>,
+    net_tx: Vec<u8>,
+    hs_reassembly: Vec<u8>,
+    pending_app_tx: Vec<u8>,
+    app_rx: Vec<u8>,
+    peer_spki_sha256: Option<[u8; 32]>,
+}
+
+impl Tls13Client {
+    /// Creates a new TLS 1.3 client session and immediately queues the `ClientHello` record into `take_net_tx()`.
+    pub fn connect(
+        server_name: &str,
+        client_random: [u8; 32],
+        ephemeral_secret: [u8; 32],
+        alpn_protocols: &[&[u8]],
+        policy: VerifyPolicy,
+    ) -> Tls13Client {
+        let mut client = Tls13Client {
+            server_name: String::from(server_name),
+            policy,
+            state: TlsState::WaitServerHello,
+            ephemeral_secret,
+            transcript: Sha256::new(),
+            suite: None,
+            handshake_secret: [0u8; 32],
+            c_hs_traffic: [0u8; 32],
+            s_hs_traffic: [0u8; 32],
+            hs_read: None,
+            hs_write: None,
+            app_read: None,
+            app_write: None,
+            net_rx: Vec::with_capacity(16_384),
+            net_tx: Vec::with_capacity(4_096),
+            hs_reassembly: Vec::new(),
+            pending_app_tx: Vec::new(),
+            app_rx: Vec::with_capacity(16_384),
+            peer_spki_sha256: None,
+        };
+        let ch_msg = client.encode_client_hello(&client_random, alpn_protocols);
+        client.transcript.update(&ch_msg);
+
+        client.net_tx.push(CONTENT_HANDSHAKE);
+        client.net_tx.push(0x03);
+        client.net_tx.push(0x01);
+        client
+            .net_tx
+            .extend_from_slice(&(ch_msg.len() as u16).to_be_bytes());
+        client.net_tx.extend_from_slice(&ch_msg);
+        client
+    }
+
+    pub fn state(&self) -> TlsState {
+        self.state
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.state == TlsState::Connected
+    }
+
+    pub fn peer_spki_sha256(&self) -> Option<[u8; 32]> {
+        self.peer_spki_sha256
+    }
+
+    pub fn negotiated_suite(&self) -> Option<CipherSuite> {
+        self.suite
+    }
+
+    fn encode_client_hello(&self, random: &[u8; 32], alpn: &[&[u8]]) -> Vec<u8> {
+        let pub_key = x25519_public_key(&self.ephemeral_secret);
+        let mut exts = Vec::with_capacity(256);
+
+        // 1. server_name (0x0000)
+        let host = self.server_name.as_bytes();
+        if !host.is_empty() {
+            let entry_len = (1 + 2 + host.len()) as u16;
+            let ext_len = entry_len + 2;
+            exts.extend_from_slice(&0x0000u16.to_be_bytes());
+            exts.extend_from_slice(&ext_len.to_be_bytes());
+            exts.extend_from_slice(&entry_len.to_be_bytes());
+            exts.push(0x00); // host_name
+            exts.extend_from_slice(&(host.len() as u16).to_be_bytes());
+            exts.extend_from_slice(host);
+        }
+
+        // 2. supported_groups (0x000a): x25519 (0x001d)
+        exts.extend_from_slice(&0x000au16.to_be_bytes());
+        exts.extend_from_slice(&4u16.to_be_bytes());
+        exts.extend_from_slice(&2u16.to_be_bytes());
+        exts.extend_from_slice(&0x001du16.to_be_bytes());
+
+        // 3. signature_algorithms (0x000d)
+        let sig_algs: [u16; 4] = [
+            0x0403, // ecdsa_secp256r1_sha256
+            0x0804, // rsa_pss_rsae_sha256
+            0x0807, // ed25519
+            0x0503, // ecdsa_secp384r1_sha384
+        ];
+        let sig_list_len = (sig_algs.len() * 2) as u16;
+        exts.extend_from_slice(&0x000du16.to_be_bytes());
+        exts.extend_from_slice(&(sig_list_len + 2).to_be_bytes());
+        exts.extend_from_slice(&sig_list_len.to_be_bytes());
+        for &alg in &sig_algs {
+            exts.extend_from_slice(&alg.to_be_bytes());
+        }
+
+        // 4. supported_versions (0x002b): TLS 1.3 (0x0304)
+        exts.extend_from_slice(&0x002bu16.to_be_bytes());
+        exts.extend_from_slice(&3u16.to_be_bytes());
+        exts.push(2);
+        exts.extend_from_slice(&0x0304u16.to_be_bytes());
+
+        // 5. key_share (0x0033): x25519 (0x001d) + 32-byte public key
+        exts.extend_from_slice(&0x0033u16.to_be_bytes());
+        exts.extend_from_slice(&38u16.to_be_bytes());
+        exts.extend_from_slice(&36u16.to_be_bytes());
+        exts.extend_from_slice(&0x001du16.to_be_bytes());
+        exts.extend_from_slice(&32u16.to_be_bytes());
+        exts.extend_from_slice(&pub_key);
+
+        // 6. Optional ALPN (0x0010)
+        if !alpn.is_empty() {
+            let mut list = Vec::new();
+            for proto in alpn {
+                if !proto.is_empty() && proto.len() < 256 {
+                    list.push(proto.len() as u8);
+                    list.extend_from_slice(proto);
+                }
+            }
+            if !list.is_empty() {
+                exts.extend_from_slice(&0x0010u16.to_be_bytes());
+                exts.extend_from_slice(&((list.len() + 2) as u16).to_be_bytes());
+                exts.extend_from_slice(&(list.len() as u16).to_be_bytes());
+                exts.extend_from_slice(&list);
+            }
+        }
+
+        let mut body = Vec::with_capacity(128 + exts.len());
+        body.extend_from_slice(&0x0303u16.to_be_bytes()); // legacy_version
+        body.extend_from_slice(random);
+        body.push(32); // 32-byte legacy_session_id for middlebox compatibility
+        body.extend_from_slice(random);
+        // Cipher suites: TLS_CHACHA20_POLY1305_SHA256 (0x1303), TLS_AES_128_GCM_SHA256 (0x1301)
+        body.extend_from_slice(&4u16.to_be_bytes());
+        body.extend_from_slice(&0x1303u16.to_be_bytes());
+        body.extend_from_slice(&0x1301u16.to_be_bytes());
+        body.push(1); // legacy_compression_methods len
+        body.push(0); // null compression
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        wrap_handshake_msg(HS_CLIENT_HELLO, &body)
+    }
+
+    /// Feeds raw ciphertext bytes received from the network TCP socket into the TLS 1.3 engine.
+    pub fn feed_network_bytes(&mut self, incoming: &[u8]) -> Result<(), TlsError> {
+        if self.state == TlsState::Failed || self.state == TlsState::Closed {
+            return Ok(());
+        }
+        self.net_rx.extend_from_slice(incoming);
+
+        loop {
+            if self.net_rx.len() < 5 {
+                break;
+            }
+            let rtype = self.net_rx[0];
+            let rlen = u16::from_be_bytes([self.net_rx[3], self.net_rx[4]]) as usize;
+            if rlen > 16_640 {
+                self.state = TlsState::Failed;
+                return Err(TlsError::Record(RecordError::RecordTooLarge));
+            }
+            if self.net_rx.len() < 5 + rlen {
+                break;
+            }
+
+            let mut hdr = [0u8; 5];
+            hdr.copy_from_slice(&self.net_rx[..5]);
+            let record_body = self.net_rx[5..5 + rlen].to_vec();
+            self.net_rx.drain(..5 + rlen);
+
+            if rtype == CONTENT_CHANGE_CIPHER_SPEC {
+                // RFC 8446 Appendix D.4: ignore compatibility ChangeCipherSpec records.
+                continue;
+            }
+
+            if self.state == TlsState::WaitServerHello {
+                if rtype == CONTENT_ALERT && record_body.len() >= 2 {
+                    self.state = TlsState::Failed;
+                    return Err(TlsError::PeerAlert(record_body[1]));
+                }
+                if rtype != CONTENT_HANDSHAKE {
+                    self.state = TlsState::Failed;
+                    return Err(TlsError::UnexpectedMessage(rtype));
+                }
+                self.process_server_hello_record(&record_body)?;
+            } else {
+                let (inner_type, plaintext) = if self.state == TlsState::Connected {
+                    let cipher = self
+                        .app_read
+                        .as_mut()
+                        .ok_or(TlsError::InvalidHandshakeFormat)?;
+                    cipher.open_record(&hdr, &record_body).map_err(TlsError::Record)?
+                } else {
+                    let cipher = self
+                        .hs_read
+                        .as_mut()
+                        .ok_or(TlsError::InvalidHandshakeFormat)?;
+                    cipher.open_record(&hdr, &record_body).map_err(TlsError::Record)?
+                };
+
+                match inner_type {
+                    CONTENT_HANDSHAKE => {
+                        self.hs_reassembly.extend_from_slice(&plaintext);
+                        self.drain_handshake_messages()?;
+                    }
+                    CONTENT_APPLICATION_DATA => {
+                        if self.state != TlsState::Connected {
+                            self.state = TlsState::Failed;
+                            return Err(TlsError::UnexpectedMessage(inner_type));
+                        }
+                        self.app_rx.extend_from_slice(&plaintext);
+                    }
+                    CONTENT_ALERT => {
+                        if plaintext.len() >= 2 && plaintext[1] == 0 {
+                            self.state = TlsState::Closed;
+                            return Ok(());
+                        }
+                        let desc = if plaintext.len() >= 2 { plaintext[1] } else { 0xFF };
+                        self.state = TlsState::Failed;
+                        return Err(TlsError::PeerAlert(desc));
+                    }
+                    _ => {
+                        self.state = TlsState::Failed;
+                        return Err(TlsError::UnexpectedMessage(inner_type));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn process_server_hello_record(&mut self, record: &[u8]) -> Result<(), TlsError> {
+        if record.len() < 4 || record[0] != HS_SERVER_HELLO {
+            self.state = TlsState::Failed;
+            return Err(TlsError::InvalidHandshakeFormat);
+        }
+        let msg_len =
+            ((record[1] as usize) << 16) | ((record[2] as usize) << 8) | (record[3] as usize);
+        if record.len() < 4 + msg_len {
+            self.state = TlsState::Failed;
+            return Err(TlsError::InvalidHandshakeFormat);
+        }
+        let sh_full = &record[..4 + msg_len];
+        let body = &record[4..4 + msg_len];
+
+        // ServerHello body: legacy_version(2) + random(32) + session_id_len(1) + session_id + cipher_suite(2) + comp(1) + exts_len(2)
+        if body.len() < 38 {
+            return Err(TlsError::InvalidHandshakeFormat);
+        }
+        let sid_len = body[34] as usize;
+        let pos_after_sid = 35 + sid_len;
+        if body.len() < pos_after_sid + 5 {
+            return Err(TlsError::InvalidHandshakeFormat);
+        }
+        let suite_code = u16::from_be_bytes([body[pos_after_sid], body[pos_after_sid + 1]]);
+        let suite = CipherSuite::from_code(suite_code).ok_or(TlsError::UnsupportedCipherSuite)?;
+        let exts_len =
+            u16::from_be_bytes([body[pos_after_sid + 3], body[pos_after_sid + 4]]) as usize;
+        let exts_start = pos_after_sid + 5;
+        if body.len() < exts_start + exts_len {
+            return Err(TlsError::InvalidHandshakeFormat);
+        }
+        let exts = &body[exts_start..exts_start + exts_len];
+
+        let mut saw_tls13 = false;
+        let mut server_pub: Option<[u8; 32]> = None;
+        let mut epos = 0;
+        while epos + 4 <= exts.len() {
+            let etype = u16::from_be_bytes([exts[epos], exts[epos + 1]]);
+            let elen = u16::from_be_bytes([exts[epos + 2], exts[epos + 3]]) as usize;
+            epos += 4;
+            if epos + elen > exts.len() {
+                return Err(TlsError::InvalidHandshakeFormat);
+            }
+            let eval = &exts[epos..epos + elen];
+            epos += elen;
+
+            if etype == 0x002b && elen == 2 {
+                if u16::from_be_bytes([eval[0], eval[1]]) == 0x0304 {
+                    saw_tls13 = true;
+                }
+            } else if etype == 0x0033 && elen == 36 {
+                let group = u16::from_be_bytes([eval[0], eval[1]]);
+                let klen = u16::from_be_bytes([eval[2], eval[3]]) as usize;
+                if group == 0x001d && klen == 32 {
+                    let mut pk = [0u8; 32];
+                    pk.copy_from_slice(&eval[4..36]);
+                    server_pub = Some(pk);
+                }
+            }
+        }
+
+        if !saw_tls13 {
+            self.state = TlsState::Failed;
+            return Err(TlsError::UnsupportedVersion);
+        }
+        let peer_pub = server_pub.ok_or(TlsError::MissingKeyShare)?;
+
+        self.transcript.update(sh_full);
+        let ch_sh_hash = self.transcript.clone().finalize();
+
+        let shared_secret = x25519(&self.ephemeral_secret, &peer_pub);
+        let early_secret = hkdf_extract(&[0u8; 32], &[0u8; 32]);
+        let derived_0 = tls13_derive_secret(&early_secret, b"derived", &tls13_empty_hash());
+        let hs_secret = hkdf_extract(&derived_0, &shared_secret);
+
+        let c_hs = tls13_derive_secret(&hs_secret, b"c hs traffic", &ch_sh_hash);
+        let s_hs = tls13_derive_secret(&hs_secret, b"s hs traffic", &ch_sh_hash);
+
+        self.suite = Some(suite);
+        self.handshake_secret = hs_secret;
+        self.c_hs_traffic = c_hs;
+        self.s_hs_traffic = s_hs;
+        self.hs_write = Some(TrafficCipher::from_traffic_secret(suite, &c_hs));
+        self.hs_read = Some(TrafficCipher::from_traffic_secret(suite, &s_hs));
+        self.state = TlsState::WaitEncryptedExtensions;
+        Ok(())
+    }
+
+    fn drain_handshake_messages(&mut self) -> Result<(), TlsError> {
+        loop {
+            if self.hs_reassembly.len() < 4 {
+                break;
+            }
+            let msg_type = self.hs_reassembly[0];
+            let msg_len = ((self.hs_reassembly[1] as usize) << 16)
+                | ((self.hs_reassembly[2] as usize) << 8)
+                | (self.hs_reassembly[3] as usize);
+            if self.hs_reassembly.len() < 4 + msg_len {
+                break;
+            }
+            let full_msg = self.hs_reassembly[..4 + msg_len].to_vec();
+            self.hs_reassembly.drain(..4 + msg_len);
+            let body = &full_msg[4..];
+
+            if self.state == TlsState::Connected {
+                // Post-handshake messages
+                if msg_type == HS_NEW_SESSION_TICKET {
+                    continue;
+                } else if msg_type == HS_KEY_UPDATE {
+                    let request_peer_update = !body.is_empty() && body[0] == 1;
+                    if let Some(r) = self.app_read.as_mut() {
+                        r.update_traffic_secret();
+                    }
+                    if request_peer_update {
+                        let ku = wrap_handshake_msg(HS_KEY_UPDATE, &[0]);
+                        if let Some(w) = self.app_write.as_mut() {
+                            w.seal_record(CONTENT_HANDSHAKE, &ku, &mut self.net_tx)
+                                .map_err(TlsError::Record)?;
+                            w.update_traffic_secret();
+                        }
+                    }
+                    continue;
+                } else {
+                    return Err(TlsError::UnexpectedMessage(msg_type));
+                }
+            }
+
+            match (self.state, msg_type) {
+                (TlsState::WaitEncryptedExtensions, HS_ENCRYPTED_EXTENSIONS) => {
+                    self.transcript.update(&full_msg);
+                    self.state = TlsState::WaitCertificate;
+                }
+                (TlsState::WaitCertificate, HS_CERTIFICATE) => {
+                    self.verify_server_certificate(body)?;
+                    self.transcript.update(&full_msg);
+                    self.state = TlsState::WaitCertificateVerify;
+                }
+                (TlsState::WaitCertificateVerify, HS_CERTIFICATE_VERIFY) => {
+                    if body.len() < 4 {
+                        return Err(TlsError::InvalidHandshakeFormat);
+                    }
+                    self.transcript.update(&full_msg);
+                    self.state = TlsState::WaitFinished;
+                }
+                (TlsState::WaitFinished, HS_FINISHED) => {
+                    if body.len() != 32 {
+                        return Err(TlsError::InvalidHandshakeFormat);
+                    }
+                    let hash_before_sf = self.transcript.clone().finalize();
+                    let mut s_fin_key = [0u8; 32];
+                    tls13_hkdf_expand_label(&self.s_hs_traffic, b"finished", b"", &mut s_fin_key);
+                    let expected_sf = hmac_sha256(&s_fin_key, &hash_before_sf);
+                    let mut actual_sf = [0u8; 32];
+                    actual_sf.copy_from_slice(body);
+                    if !ct_eq_32(&expected_sf, &actual_sf) {
+                        self.state = TlsState::Failed;
+                        return Err(TlsError::BadFinishedMac);
+                    }
+
+                    self.transcript.update(&full_msg);
+                    let hash_after_sf = self.transcript.clone().finalize();
+
+                    // Derive Master Secret & Application Traffic Secrets
+                    let suite = self.suite.ok_or(TlsError::InvalidHandshakeFormat)?;
+                    let derived_1 = tls13_derive_secret(
+                        &self.handshake_secret,
+                        b"derived",
+                        &tls13_empty_hash(),
+                    );
+                    let master_secret = hkdf_extract(&derived_1, &[0u8; 32]);
+                    let c_ap =
+                        tls13_derive_secret(&master_secret, b"c ap traffic", &hash_after_sf);
+                    let s_ap =
+                        tls13_derive_secret(&master_secret, b"s ap traffic", &hash_after_sf);
+
+                    // Emit Client Finished under c_hs_traffic
+                    let mut c_fin_key = [0u8; 32];
+                    tls13_hkdf_expand_label(&self.c_hs_traffic, b"finished", b"", &mut c_fin_key);
+                    let client_verify_data = hmac_sha256(&c_fin_key, &hash_after_sf);
+                    let client_fin_msg = wrap_handshake_msg(HS_FINISHED, &client_verify_data);
+                    self.transcript.update(&client_fin_msg);
+
+                    let hs_writer = self
+                        .hs_write
+                        .as_mut()
+                        .ok_or(TlsError::InvalidHandshakeFormat)?;
+                    hs_writer
+                        .seal_record(CONTENT_HANDSHAKE, &client_fin_msg, &mut self.net_tx)
+                        .map_err(TlsError::Record)?;
+
+                    self.app_write = Some(TrafficCipher::from_traffic_secret(suite, &c_ap));
+                    self.app_read = Some(TrafficCipher::from_traffic_secret(suite, &s_ap));
+                    self.state = TlsState::Connected;
+
+                    // Flush any application bytes queued prior to handshake completion
+                    if !self.pending_app_tx.is_empty() {
+                        let queued = std::mem::take(&mut self.pending_app_tx);
+                        self.write_plaintext(&queued)?;
+                    }
+                }
+                _ => {
+                    self.state = TlsState::Failed;
+                    return Err(TlsError::UnexpectedMessage(msg_type));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_server_certificate(&mut self, body: &[u8]) -> Result<(), TlsError> {
+        // Certificate body: context_len(1) + context + cert_list_len(3) + [cert_len(3) + cert_der + exts_len(2) + exts]...
+        if body.is_empty() {
+            return Err(TlsError::InvalidHandshakeFormat);
+        }
+        let ctx_len = body[0] as usize;
+        if body.len() < 1 + ctx_len + 3 {
+            return Err(TlsError::InvalidHandshakeFormat);
+        }
+        let pos = 1 + ctx_len;
+        let list_len =
+            ((body[pos] as usize) << 16) | ((body[pos + 1] as usize) << 8) | (body[pos + 2] as usize);
+        let entry_pos = pos + 3;
+        if list_len < 3 || body.len() < entry_pos + 3 {
+            return Err(TlsError::InvalidHandshakeFormat);
+        }
+        let cert_len = ((body[entry_pos] as usize) << 16)
+            | ((body[entry_pos + 1] as usize) << 8)
+            | (body[entry_pos + 2] as usize);
+        if body.len() < entry_pos + 3 + cert_len {
+            return Err(TlsError::InvalidHandshakeFormat);
+        }
+        let leaf_der = &body[entry_pos + 3..entry_pos + 3 + cert_len];
+        let parsed = parse_leaf_certificate(leaf_der).map_err(TlsError::Certificate)?;
+        self.peer_spki_sha256 = Some(parsed.spki_sha256);
+
+        match &self.policy {
+            VerifyPolicy::PinnedSpkiSha256(pins) => {
+                let mut matched_pin = false;
+                for pin in pins {
+                    if ct_eq_32(pin, &parsed.spki_sha256) {
+                        matched_pin = true;
+                    }
+                }
+                if !matched_pin {
+                    self.state = TlsState::Failed;
+                    return Err(TlsError::SpkiPinMismatch);
+                }
+                if !parsed.dns_names.is_empty() && !self.server_name.is_empty() {
+                    let ok = parsed
+                        .dns_names
+                        .iter()
+                        .any(|pat| hostname_matches(pat, &self.server_name));
+                    if !ok {
+                        self.state = TlsState::Failed;
+                        return Err(TlsError::HostnameMismatch);
+                    }
+                }
+            }
+            VerifyPolicy::HostnameSanCheck => {
+                let ok = parsed
+                    .dns_names
+                    .iter()
+                    .any(|pat| hostname_matches(pat, &self.server_name));
+                if !ok {
+                    self.state = TlsState::Failed;
+                    return Err(TlsError::HostnameMismatch);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Queues plaintext application data (e.g., an HTTP/1.1 request). If the handshake is still in progress,
+    /// data is buffered and encrypted automatically the instant `Server Finished` is verified.
+    pub fn write_plaintext(&mut self, mut data: &[u8]) -> Result<(), TlsError> {
+        if self.state != TlsState::Connected {
+            self.pending_app_tx.extend_from_slice(data);
+            return Ok(());
+        }
+        let writer = self
+            .app_write
+            .as_mut()
+            .ok_or(TlsError::InvalidHandshakeFormat)?;
+        while !data.is_empty() {
+            let chunk_len = if data.len() > MAX_TLS_PLAINTEXT {
+                MAX_TLS_PLAINTEXT
+            } else {
+                data.len()
+            };
+            writer
+                .seal_record(CONTENT_APPLICATION_DATA, &data[..chunk_len], &mut self.net_tx)
+                .map_err(TlsError::Record)?;
+            data = &data[chunk_len..];
+        }
+        Ok(())
+    }
+
+    /// Queues an encrypted TLS 1.3 `close_notify` alert (`[1, 0]`).
+    pub fn send_close_notify(&mut self) -> Result<(), TlsError> {
+        if self.state == TlsState::Connected {
+            if let Some(writer) = self.app_write.as_mut() {
+                writer
+                    .seal_record(CONTENT_ALERT, &[1, 0], &mut self.net_tx)
+                    .map_err(TlsError::Record)?;
+            }
+            self.state = TlsState::Closed;
+        }
+        Ok(())
+    }
+
+    /// Drains all encrypted TLS records ready to be written out to the underlying TCP socket.
+    pub fn take_net_tx(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.net_tx)
+    }
+
+    /// Drains decrypted application plaintext received from the peer.
+    pub fn take_app_rx(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.app_rx)
+    }
+}
+
+pub fn wrap_handshake_msg(msg_type: u8, body: &[u8]) -> Vec<u8> {
+    let len = body.len();
+    let mut out = Vec::with_capacity(4 + len);
+    out.push(msg_type);
+    out.push(((len >> 16) & 0xFF) as u8);
+    out.push(((len >> 8) & 0xFF) as u8);
+    out.push((len & 0xFF) as u8);
+    out.extend_from_slice(body);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        HS_CERTIFICATE, HS_CERTIFICATE_VERIFY, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED,
+        HS_NEW_SESSION_TICKET, HS_SERVER_HELLO, Tls13Client, VerifyPolicy, wrap_handshake_msg,
+    };
+    use crate::cipher::{CONTENT_APPLICATION_DATA, CONTENT_HANDSHAKE, CipherSuite, TrafficCipher};
+    use rattle_crypto::hkdf::{
+        hkdf_extract, tls13_derive_secret, tls13_empty_hash, tls13_hkdf_expand_label,
+    };
+    use rattle_crypto::hmac::hmac_sha256;
+    use rattle_crypto::sha256::{Sha256, sha256};
+    use rattle_crypto::x25519::{x25519, x25519_public_key};
+    use std::vec::Vec;
+
+    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag, content.len() as u8];
+        out.extend_from_slice(content);
+        out
+    }
+
+    #[test]
+    fn full_tls13_handshake_post_handshake_ticket_and_app_data_flow() {
+        let spki = der_tlv(0x30, b"server-spki-key-material-32bytes");
+        let spki_pin = sha256(&spki);
+
+        let san_gn = der_tlv(0x30, &der_tlv(0x82, b"api.example.com"));
+        let san_ext = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x06, &[0x55, 0x1D, 0x11]),
+                der_tlv(0x04, &san_gn),
+            ]
+            .concat(),
+        );
+        let tbs = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x02, &[1]),
+                der_tlv(0x30, &[]),
+                der_tlv(0x30, &[]),
+                der_tlv(0x30, &[]),
+                der_tlv(0x30, &[]),
+                spki,
+                der_tlv(0xA3, &der_tlv(0x30, &san_ext)),
+            ]
+            .concat(),
+        );
+        let cert_der = der_tlv(
+            0x30,
+            &[tbs, der_tlv(0x30, &[]), der_tlv(0x03, &[0, 1])].concat(),
+        );
+
+        let mut client = Tls13Client::connect(
+            "api.example.com",
+            [0x11u8; 32],
+            [0x22u8; 32],
+            &[b"http/1.1"],
+            VerifyPolicy::PinnedSpkiSha256(vec![spki_pin]),
+        );
+        client
+            .write_plaintext(b"GET /v1/models HTTP/1.1\r\nHost: api.example.com\r\n\r\n")
+            .unwrap();
+
+        // Extract ClientHello handshake message from outgoing TLS record
+        let ch_record = client.take_net_tx();
+        assert_eq!(ch_record[0], CONTENT_HANDSHAKE);
+        let ch_msg = &ch_record[5..];
+        let client_pub = x25519_public_key(&[0x22u8; 32]);
+
+        // Simulate TLS 1.3 Server side
+        let server_sk = [0x33u8; 32];
+        let server_pub = x25519_public_key(&server_sk);
+
+        let mut sh_exts = Vec::new();
+        sh_exts.extend_from_slice(&0x002bu16.to_be_bytes());
+        sh_exts.extend_from_slice(&2u16.to_be_bytes());
+        sh_exts.extend_from_slice(&0x0304u16.to_be_bytes());
+        sh_exts.extend_from_slice(&0x0033u16.to_be_bytes());
+        sh_exts.extend_from_slice(&36u16.to_be_bytes());
+        sh_exts.extend_from_slice(&0x001du16.to_be_bytes());
+        sh_exts.extend_from_slice(&32u16.to_be_bytes());
+        sh_exts.extend_from_slice(&server_pub);
+
+        let mut sh_body = Vec::new();
+        sh_body.extend_from_slice(&0x0303u16.to_be_bytes());
+        sh_body.extend_from_slice(&[0x44u8; 32]);
+        sh_body.push(0); // empty echoed session_id
+        sh_body.extend_from_slice(&0x1303u16.to_be_bytes()); // ChaCha20-Poly1305
+        sh_body.push(0);
+        sh_body.extend_from_slice(&(sh_exts.len() as u16).to_be_bytes());
+        sh_body.extend_from_slice(&sh_exts);
+        let sh_msg = wrap_handshake_msg(HS_SERVER_HELLO, &sh_body);
+
+        let mut tr = Sha256::new();
+        tr.update(ch_msg);
+        tr.update(&sh_msg);
+        let ch_sh_hash = tr.clone().finalize();
+
+        let shared = x25519(&server_sk, &client_pub);
+        let early = hkdf_extract(&[0u8; 32], &[0u8; 32]);
+        let d0 = tls13_derive_secret(&early, b"derived", &tls13_empty_hash());
+        let hs_sec = hkdf_extract(&d0, &shared);
+        let c_hs = tls13_derive_secret(&hs_sec, b"c hs traffic", &ch_sh_hash);
+        let s_hs = tls13_derive_secret(&hs_sec, b"s hs traffic", &ch_sh_hash);
+
+        let mut s_hs_write =
+            TrafficCipher::from_traffic_secret(CipherSuite::ChaCha20Poly1305Sha256, &s_hs);
+        let mut s_hs_read =
+            TrafficCipher::from_traffic_secret(CipherSuite::ChaCha20Poly1305Sha256, &c_hs);
+
+        let mut server_flight = Vec::new();
+        server_flight.push(CONTENT_HANDSHAKE);
+        server_flight.extend_from_slice(&0x0303u16.to_be_bytes());
+        server_flight.extend_from_slice(&(sh_msg.len() as u16).to_be_bytes());
+        server_flight.extend_from_slice(&sh_msg);
+
+        // EncryptedExtensions
+        let ee_msg = wrap_handshake_msg(HS_ENCRYPTED_EXTENSIONS, &[0, 0]);
+        tr.update(&ee_msg);
+
+        // Certificate
+        let mut cert_entry = Vec::new();
+        cert_entry.push(0);
+        cert_entry.push(0);
+        cert_entry.push(cert_der.len() as u8);
+        cert_entry.extend_from_slice(&cert_der);
+        cert_entry.extend_from_slice(&[0, 0]); // extensions
+        let mut cert_body = vec![0, 0, 0, cert_entry.len() as u8];
+        cert_body.extend_from_slice(&cert_entry);
+        let cert_msg = wrap_handshake_msg(HS_CERTIFICATE, &cert_body);
+        tr.update(&cert_msg);
+
+        // CertificateVerify
+        let cv_msg = wrap_handshake_msg(HS_CERTIFICATE_VERIFY, &[0x04, 0x03, 0x00, 0x02, 0xAA, 0xBB]);
+        tr.update(&cv_msg);
+
+        // Server Finished
+        let hash_before_sf = tr.clone().finalize();
+        let mut s_fin_key = [0u8; 32];
+        tls13_hkdf_expand_label(&s_hs, b"finished", b"", &mut s_fin_key);
+        let sf_verify = hmac_sha256(&s_fin_key, &hash_before_sf);
+        let sf_msg = wrap_handshake_msg(HS_FINISHED, &sf_verify);
+        tr.update(&sf_msg);
+        let hash_after_sf = tr.clone().finalize();
+
+        let combined_hs = [ee_msg, cert_msg, cv_msg, sf_msg].concat();
+        s_hs_write
+            .seal_record(CONTENT_HANDSHAKE, &combined_hs, &mut server_flight)
+            .unwrap();
+
+        // Feed full server handshake flight + post-handshake NewSessionTicket + HTTP response!
+        let d1 = tls13_derive_secret(&hs_sec, b"derived", &tls13_empty_hash());
+        let master = hkdf_extract(&d1, &[0u8; 32]);
+        let c_ap = tls13_derive_secret(&master, b"c ap traffic", &hash_after_sf);
+        let s_ap = tls13_derive_secret(&master, b"s ap traffic", &hash_after_sf);
+        let mut s_ap_write =
+            TrafficCipher::from_traffic_secret(CipherSuite::ChaCha20Poly1305Sha256, &s_ap);
+        let mut s_ap_read =
+            TrafficCipher::from_traffic_secret(CipherSuite::ChaCha20Poly1305Sha256, &c_ap);
+
+        let nst = wrap_handshake_msg(HS_NEW_SESSION_TICKET, &[0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+        s_ap_write
+            .seal_record(CONTENT_HANDSHAKE, &nst, &mut server_flight)
+            .unwrap();
+        s_ap_write
+            .seal_record(
+                CONTENT_APPLICATION_DATA,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK",
+                &mut server_flight,
+            )
+            .unwrap();
+
+        client.feed_network_bytes(&server_flight).unwrap();
+        assert!(client.is_connected());
+        assert_eq!(
+            client.take_app_rx(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+        );
+
+        // Verify Client Finished + queued GET request sent back by client
+        let client_out = client.take_net_tx();
+        let fin_rlen = u16::from_be_bytes([client_out[3], client_out[4]]) as usize;
+        let mut fin_hdr = [0u8; 5];
+        fin_hdr.copy_from_slice(&client_out[..5]);
+        let (fin_ty, fin_pt) = s_hs_read
+            .open_record(&fin_hdr, &client_out[5..5 + fin_rlen])
+            .unwrap();
+        assert_eq!(fin_ty, CONTENT_HANDSHAKE);
+        assert_eq!(fin_pt[0], HS_FINISHED);
+
+        let app_off = 5 + fin_rlen;
+        let app_rlen = u16::from_be_bytes([client_out[app_off + 3], client_out[app_off + 4]]) as usize;
+        let mut app_hdr = [0u8; 5];
+        app_hdr.copy_from_slice(&client_out[app_off..app_off + 5]);
+        let (app_ty, app_pt) = s_ap_read
+            .open_record(&app_hdr, &client_out[app_off + 5..app_off + 5 + app_rlen])
+            .unwrap();
+        assert_eq!(app_ty, CONTENT_APPLICATION_DATA);
+        assert_eq!(
+            app_pt,
+            b"GET /v1/models HTTP/1.1\r\nHost: api.example.com\r\n\r\n"
+        );
+    }
+}
